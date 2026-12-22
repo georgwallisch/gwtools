@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-REBOOT=0
+MAYREBOOT=0
 FORCEREBOOT=0
 SHUTDOWN=0
 SLEEPTIME=10
@@ -9,20 +9,28 @@ UPGRADEMODE="full-upgrade"
 AUTOREMOVE_SIMULATE=0
 AUTOREMOVEOPT=""
 ASSUMEYES=0
-BASEINSTALL=(openssh-server debian-goodies)
+BASEINSTALL=(openssh-server debian-goodies at)
 DOBASEINSTALL=0
 SHOWHELP=0
 INSTALLPACKAGES=()
-VERSION="1.3"
-OPTIONLIST="hnrRSBy"
+VERSION="1.4"
+OPTIONLIST=":a:hnrRSBy"
+OPTIONHELP="[-hnrRSBy] [-a timespec]"
+AT=""
+PLURAL=""
 
 while getopts "$OPTIONLIST" opt; do
 	case "$opt" in
+		a) AT="$OPTARG"
+		   ;;
+		:) echo "Fehler: Option -$OPTARG erwartet ein Argument."
+		   SHOWHELP=1
+		   ;;
 		h) SHOWHELP=1 ;;
 		n) UPGRADEMODE="upgrade"
 		   AUTOREMOVE_SIMULATE=1
 		   ;;
-		r) REBOOT=1
+		r) MAYREBOOT=1
 		   AUTOREMOVE_SIMULATE=1
 		   ;;
 		R) FORCEREBOOT=1
@@ -33,6 +41,9 @@ while getopts "$OPTIONLIST" opt; do
 		   ;;
 		B) DOBASEINSTALL=1 ;;
 		y) ASSUMEYES=1 ;;
+		\?) echo "Unbekannte Option -$OPTARG"
+		   SHOWHELP=1
+		   ;;
 	esac
 done
 
@@ -44,6 +55,10 @@ else
     AUTOREMOVEOPT=""
 fi
 
+if (( SHUTDOWNTIME > 1 )); then
+	PLURAL="s"
+fi
+
 shift $((OPTIND-1))
 
 echo -e "\n *************************"
@@ -52,14 +67,15 @@ echo -e   " *************************\n"
 
 
 if (( SHOWHELP )); then
-	echo -e "Usage: $(basename $0) [-$OPTIONLIST] [package names]\n\n"
+	echo -e "Usage: $(basename "$0") $OPTIONHELP [package names]\n\n"
 	echo -e "Options:\n"
 	echo -e "\t-n Do normal upgrade instead of full-upgrade. Also autoremove will be just simulated and not executed.\n"
 	echo -e "\t-r Reboot after script completed if necessary.\n"
 	echo -e "\t-R Force reboot after script completed.\n"
-	echo -e "\t-S Shutdown system ${SHUTDOWNTIME} minute(s) after script completed.\n"
-	echo -e "\t-B Install basic packages: ${BASEINSTALL[@]}\n"
+	echo -e "\t-S Shutdown system ${SHUTDOWNTIME} minute${PLURAL} after script completed.\n"
+	echo -e "\t-B Install basic packages: ${BASEINSTALL[*]}\n"
 	echo -e "\t-y Assume yes on autoremove.\n"
+	echo -e "\t-a timespec Perform reboot or shutdown (with -r, -R or -S) at given time e. g. -a 03:00 oder -a \"now + 2 hours\"\n"
 	echo -e "\n[package names]: Install given packages.\n\n"
 
 	exit 0
@@ -71,24 +87,52 @@ if (( EUID != 0 )); then
 	exit 1
 fi
 
+check_at() {
+	local out
+	if ! out=$(echo ":" | at "$AT" 2>&1); then
+		echo -e "ERROR: 'at' failed or invalid timespec:\n$out"
+		exit 1
+	fi
+	atrm "$(awk '/^job /{print $2}' <<<"$out")"
+}
 
-SUMOPTS=$((SHUTDOWN + FORCEREBOOT + REBOOT))
+SUMOPTS=$((SHUTDOWN + FORCEREBOOT + MAYREBOOT))
 
 if (( SUMOPTS > 1 )); then
 	echo -e "ERROR: Multiple use of options -r -R and -S!\nYou may only use one of it!\nAborting..\n"
 	exit 1
 fi
 
+ACTION="do nothing with your"
+
 if (( SHUTDOWN )); then
 	echo -e "SHUTDOWN option is set! Will shutdown system when finished!!\n"
+	ACTION="shutdown"
 elif (( FORCEREBOOT )); then
 	echo -e "FORCE REBOOT option is set! Will reboot when finished.\n"
-elif (( REBOOT )); then
+	ACTION="reboot"
+elif (( MAYREBOOT )); then
 	echo -e "REBOOT option is set! Will reboot if necessary when finished.\n"
+	ACTION="reboot"
+fi
+
+if [[ -n "$AT" ]]; then
+	echo -e "AT option is set! Will $ACTION system at $AT"
+	if (( SUMOPTS < 1 )); then
+		echo -e "because you set -a without any shutdown or reboot option!!"
+	fi
+	echo -e "\n"
+
+	if command -v at >/dev/null 2>&1; then
+		check_at
+	elif (( ! DOBASEINSTALL )); then
+		echo "ERROR: 'at' command is not installed! Aborting.."
+		exit 1
+	fi
 fi
 
 if (( DOBASEINSTALL )); then
-	echo -e "BASE INSTALL option is set! Adding packets ${BASEINSTALL[@]} to install list.\n"
+	echo -e "BASE INSTALL option is set! Adding packets ${BASEINSTALL[*]} to install list.\n"
 	INSTALLPACKAGES+=("${BASEINSTALL[@]}")
 fi
 
@@ -127,6 +171,10 @@ if (( ${#INSTALLPACKAGES[@]} > 0 )); then
     fi
 fi
 
+if [[ -n "$AT" ]] && (( DOBASEINSTALL )); then
+	check_at
+fi
+
 echo "Running AUTOCLEAN.."
 if ! apt-get autoclean; then
 	echo "ERROR during autoclean!"
@@ -153,28 +201,42 @@ fi
 
 echo -e "** Finished APT-GET Runner! **\n"
 
-DOREBOOT=0
-MSG="Have a good day!"
+SHOULDREBOOT=0
 
-if (( FORCEREBOOT )); then
-	MSG="Rebooting in ${SLEEPTIME} seconds..."
-	DOREBOOT=1	
-elif (( REBOOT )); then
-	if [[ -f /var/run/reboot-required ]]; then
-		MSG="System reboot required. Rebooting in ${SLEEPTIME} seconds..."
-		DOREBOOT=1
-	else
-		MSG="No reboot required. $MSG"
-	fi	
+if [[ -f /var/run/reboot-required ]]; then
+	echo "System reboot required!"
+	SHOULDREBOOT=1
+else
+	echo "No reboot required."
+fi
+
+DOREBOOT=0
+
+if (( FORCEREBOOT || (MAYREBOOT && SHOULDREBOOT) )); then
+	DOREBOOT=1
 fi
 
 if (( SHUTDOWN )); then
-	echo "Shutting down system in ${SHUTDOWNTIME} minute(s)..."
-	shutdown -hP "+${SHUTDOWNTIME}"
+	if [[ -n "$AT" ]]; then
+		echo "Shutting down system at ${AT} ..."
+		echo "shutdown -h now" | at "$AT" || { echo "ERROR: scheduling failed!"; exit 1; }
+	else
+		echo "Shutting down system in ${SHUTDOWNTIME} minute${PLURAL}..."
+		shutdown -hP "+${SHUTDOWNTIME}"
+	fi
 elif (( DOREBOOT )); then
-	echo "${MSG}"
-	sleep "$SLEEPTIME"
-	reboot
+	if [[ -n "$AT" ]]; then
+		echo "Rebooting at ${AT} ..."
+		echo "reboot" | at "$AT" || { echo "ERROR: scheduling failed!"; exit 1; }
+	else
+		echo "Rebooting in ${SLEEPTIME} seconds..."
+		sleep "$SLEEPTIME"
+		reboot
+	fi
 else
-	echo "${MSG}"
+	if (( SHOULDREBOOT )); then
+		echo "Not rebooting (no -r given). Please reboot later."
+	else
+		echo "Have a good day!"
+	fi
 fi
